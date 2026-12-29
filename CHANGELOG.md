@@ -4,6 +4,24 @@ Notable changes per release. Versions follow [semantic versioning](https://semve
 the major number changes when an existing installation needs manual work to keep
 running.
 
+## Unreleased
+
+### Fixed
+
+- **A stalled volume no longer takes the dashboard down with it.** History was
+  written and read on the event loop, so when an NFS server stopped answering
+  for a few minutes everything else stopped too — `/login` included, which is
+  what the liveness probe asks for, and Kubernetes killed a healthy process
+  with exit code 137. The store now has a thread of its own. Samples taken
+  during a stall wait in memory, up to a limit, and are filed under the minutes
+  they belong to once the volume is back; a chart asked for meanwhile is refused
+  after ten seconds and the page keeps the one it has.
+
+### Changed
+
+- The chart's probes allow five seconds for an answer rather than the
+  Kubernetes default of one.
+
 ## 1.8.2 — 2026-09-01
 
 ### Fixed
