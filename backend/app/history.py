@@ -31,12 +31,14 @@ volume may well be NFS, where SQLite documents that WAL does not work.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 log = logging.getLogger("history")
 
@@ -548,3 +550,85 @@ class History:
             log.warning("history did not close cleanly: %s", exc)
         self._db = None
         self.available = False
+
+
+class Busy(Exception):
+    """The volume has not answered in the time a reader is prepared to wait."""
+
+
+class Worker:
+    """The store on a thread of its own, for callers that live on the event loop.
+
+    SQLite waits for its file, and on NFS that wait can last minutes. On the
+    event loop it stopped everything else too, /login included, so a stalled
+    volume read as a dead process and the liveness probe had it killed.
+
+    One thread, not a pool: the store has a single connection behind a single
+    lock, so more of them would only queue inside it — and every one stuck there
+    would be one fewer for whoever shared the pool.
+    """
+
+    # Samples waiting for the volume. They carry their own time, so a stall is
+    # filled in afterwards rather than lost, but not at any price in memory:
+    # this is roughly 20 MB, and a quarter of an hour for a hundred devices.
+    MAX_PENDING = 100_000
+    # How long a chart waits before giving up. The page keeps what it has drawn.
+    READ_TIMEOUT = 10.0
+
+    def __init__(self, store: History) -> None:
+        self.store = store
+        self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="history")
+        self._lock = threading.Lock()   # guards the counter, never held over I/O
+        self._pending = 0
+        self._dropping = False
+
+    @property
+    def available(self) -> bool:
+        return self.store.available
+
+    def record(self, samples: list[tuple[str, str, float]], now: float) -> None:
+        """Hand over one round of (kind, name, value). Returns at once."""
+        if not self.available:
+            return
+        with self._lock:
+            full = self._pending + len(samples) > self.MAX_PENDING
+            if not full:
+                self._pending += len(samples)
+        if full:
+            if not self._dropping:   # once per stall, not once per poll
+                log.warning("history volume is not keeping up, dropping samples")
+            self._dropping = True
+            return
+        self._dropping = False
+        self._thread.submit(self._write, samples, now)
+
+    def _write(self, samples: list[tuple[str, str, float]], now: float) -> None:
+        try:
+            for kind, name, value in samples:
+                self.store.add(kind, name, value, now)
+            self.store.commit(now)
+        except Exception as exc:   # nobody collects the future, so say it here
+            log.warning("history write failed: %s", exc)
+        finally:
+            with self._lock:
+                self._pending -= len(samples)
+
+    async def _ask(self, call, *args):
+        future = asyncio.get_running_loop().run_in_executor(self._thread, call, *args)
+        try:
+            return await asyncio.wait_for(future, self.READ_TIMEOUT)
+        except TimeoutError:
+            raise Busy from None
+
+    async def read(self, *args) -> dict[str, list]:
+        return await self._ask(self.store.read, *args)
+
+    async def devices(self) -> list[str]:
+        return await self._ask(self.store.devices)
+
+    async def span(self) -> dict:
+        return await self._ask(self.store.span)
+
+    def stop(self) -> None:
+        """Take no more work, and do not wait for a volume that may be gone."""
+        self._thread.shutdown(wait=False, cancel_futures=True)

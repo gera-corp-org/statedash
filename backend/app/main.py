@@ -46,6 +46,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Statedash", lifespan=lifespan)
 
 
+@app.exception_handler(history_store.Busy)
+async def history_busy(request: Request, exc: history_store.Busy):
+    """The page keeps the chart it has on any refusal, which is right here too."""
+    return JSONResponse({"detail": "history volume is not answering"}, status_code=503)
+
+
 def client_ip(request: Request) -> str:
     """Client IP; behind a reverse proxy take the first address from X-Forwarded-For."""
     forwarded = request.headers.get("x-forwarded-for", "")
@@ -253,7 +259,7 @@ async def history(range: str = "24h", kind: str = "throughput", ip: str = "", ke
         if not ip:
             raise HTTPException(status_code=400, detail="err.host_not_found")
         names = [f"{ip}|down", f"{ip}|up"]
-        series = store.read("host", names, start, now, MAX_POINTS)
+        series = await store.read("host", names, start, now, MAX_POINTS)
     elif kind == "peer":
         # A WireGuard peer is identified by its public key rather than an
         # address, but it comes and goes like a device, so it is kept under the
@@ -261,16 +267,16 @@ async def history(range: str = "24h", kind: str = "throughput", ip: str = "", ke
         if not key:
             raise HTTPException(status_code=400, detail="err.peer_not_found")
         names = [f"peer|{key}|down", f"peer|{key}|up"]
-        series = store.read("host", names, start, now, MAX_POINTS)
+        series = await store.read("host", names, start, now, MAX_POINTS)
     elif kind == "system":
         names = [f"sys|{key}" for key in ("cpu", "memory", "swap", "temperature",
                                           "mbuf", "states", "disk")]
-        series = store.read("agg", names, start, now, MAX_POINTS)
+        series = await store.read("agg", names, start, now, MAX_POINTS)
     else:
         names = ["net|down", "net|up"]
         for iface in _iface_names():
             names += [f"iface|{iface}|down", f"iface|{iface}|up"]
-        series = store.read("agg", names, start, now, MAX_POINTS)
+        series = await store.read("agg", names, start, now, MAX_POINTS)
 
     return {
         "available": True,
@@ -292,7 +298,7 @@ async def history(range: str = "24h", kind: str = "throughput", ip: str = "", ke
 @app.get("/api/history/devices")
 async def history_devices():
     """Hosts and peers the store has figures for, named as the interface shows them."""
-    names = tracker.history.devices()
+    names = await tracker.history.devices()
     out = []
     for name in names:
         if name.startswith("peer|"):
@@ -334,7 +340,7 @@ def _device_order(dev: dict) -> tuple:
 @app.get("/api/history/span")
 async def history_span():
     """What the store holds, and how much room it takes."""
-    return tracker.history.span()
+    return await tracker.history.span()
 
 
 @app.get("/api/interfaces")

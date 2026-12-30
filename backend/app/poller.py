@@ -531,7 +531,7 @@ class Tracker:
         # Long-term history. Falls back to doing nothing when there is no
         # writable path, which is what an installation without a volume has.
         path = config.HISTORY_PATH or os.path.join(os.path.dirname(settings.PATH), "history.db")
-        self.history = history_store.History(path)
+        self.history = history_store.Worker(history_store.History(path))
         # when the traffic records were last read, so the totals can be
         # integrated over the interval that actually passed
         self.last_traffic_poll: float = 0.0
@@ -540,6 +540,8 @@ class Tracker:
         self._enrich_task: asyncio.Task | None = None
         self._states_task: asyncio.Task | None = None
         self._wg_task: asyncio.Task | None = None
+        self._blocked_task: asyncio.Task | None = None
+        self._system_task: asyncio.Task | None = None
 
     def zone_interfaces(self) -> dict[str, list[str]]:
         """Subnet -> the interfaces it lives on.
@@ -594,9 +596,11 @@ class Tracker:
             pass
 
     async def stop(self) -> None:
-        for task in (self._task, self._enrich_task, self._states_task, self._wg_task):
+        for task in (self._task, self._enrich_task, self._states_task, self._wg_task,
+                     self._blocked_task, self._system_task):
             if task:
                 task.cancel()
+        self.history.stop()
         await self.client.close()
 
     async def _poll_loop(self) -> None:
@@ -738,18 +742,16 @@ class Tracker:
         # two days rather than a week. Buckets are folded in memory and written
         # when they close, so this costs one insert a minute per series rather
         # than one per poll.
-        store = self.history
-        if store.available:
+        if self.history.available:
             total = self.totals[-1]
-            store.add("agg", "net|down", total[1], now)
-            store.add("agg", "net|up", total[2], now)
+            samples = [("agg", "net|down", total[1]), ("agg", "net|up", total[2])]
             for name, (down, up) in iface_sums.items():
-                store.add("agg", f"iface|{name}|down", down, now)
-                store.add("agg", f"iface|{name}|up", up, now)
+                samples.append(("agg", f"iface|{name}|down", down))
+                samples.append(("agg", f"iface|{name}|up", up))
             for host in seen.values():
-                store.add("host", f"{host.ip}|down", host.bps_down, now)
-                store.add("host", f"{host.ip}|up", host.bps_up, now)
-            store.commit(now)
+                samples.append(("host", f"{host.ip}|down", host.bps_down))
+                samples.append(("host", f"{host.ip}|up", host.bps_up))
+            self.history.record(samples, now)
 
     async def _enrich_loop(self) -> None:
         # give the poller time to collect hosts so names resolve on the first pass
@@ -857,9 +859,8 @@ class Tracker:
                 # The tiles show a moment; this keeps the year. Only the
                 # percentage of each reading is worth keeping — the byte counts
                 # behind it are a property of the hardware, not of the day.
-                store = self.history
-                if store.available:
-                    now = time.time()
+                if self.history.available:
+                    samples = []
                     for key, reading in self.system.items():
                         if not reading:
                             continue
@@ -867,8 +868,8 @@ class Tracker:
                         if value is None:
                             value = reading.get("total", reading.get("value"))
                         if value is not None:
-                            store.add("agg", f"sys|{key}", float(value), now)
-                    store.commit(now)
+                            samples.append(("agg", f"sys|{key}", float(value)))
+                    self.history.record(samples, time.time())
             except Exception as exc:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 if status == 403:
@@ -922,6 +923,7 @@ class Tracker:
             try:
                 peers = await self.client.wireguard_peers()
                 now = time.time()
+                samples = []
                 for peer in peers:
                     key = peer["public_key"] or peer["name"]
                     last = prev.get(key)
@@ -941,11 +943,9 @@ class Tracker:
                     # hourly point kept five weeks — because a peer comes and
                     # goes the way a device does. rx is what the firewall
                     # received from the client, which is that client's upload.
-                    if self.history.available:
-                        self.history.add("host", f"peer|{key}|down", peer["tx_bps"], now)
-                        self.history.add("host", f"peer|{key}|up", peer["rx_bps"], now)
-                if self.history.available:
-                    self.history.commit(now)
+                    samples.append(("host", f"peer|{key}|down", peer["tx_bps"]))
+                    samples.append(("host", f"peer|{key}|up", peer["rx_bps"]))
+                self.history.record(samples, now)
                 self.wg_peers = peers
                 self.wg_error = ""
                 self.wg_ts = now
