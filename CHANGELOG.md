@@ -4,7 +4,7 @@ Notable changes per release. Versions follow [semantic versioning](https://semve
 the major number changes when an existing installation needs manual work to keep
 running.
 
-## Unreleased
+## 1.8.3 — 2026-12-30
 
 ### Fixed
 
